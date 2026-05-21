@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>3D粒子星球 - 手势控制</title>
+<style>
+body{margin:0;overflow:hidden;background:#050510;font-family:Arial,sans-serif}
+#loading{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;color:#fff;font-size:20px;z-index:100;background:#050510;transition:opacity 1s;letter-spacing:2px}
+#loading.hidden{opacity:0;pointer-events:none}
+#gesture{position:fixed;top:24px;left:50%;transform:translateX(-50%);color:rgba(255,255,255,0.7);font-size:14px;z-index:10;pointer-events:none;background:rgba(0,0,0,0.55);padding:6px 18px;border-radius:20px;opacity:0;transition:opacity .35s;backdrop-filter:blur(4px);white-space:nowrap}
+#gesture.show{opacity:1}
+#nocam{position:fixed;inset:0;display:none;align-items:center;justify-content:center;color:rgba(255,255,255,0.45);font-size:15px;z-index:100;background:rgba(5,5,16,0.92);line-height:1.8;text-align:center}
+#info{position:fixed;bottom:28px;left:50%;transform:translateX(-50%);color:rgba(255,255,255,0.25);font-size:12px;z-index:10;pointer-events:none;user-select:none;text-align:center;line-height:1.7;letter-spacing:0.5px}
+</style>
+</head>
+<body>
+
+<div id="loading">🌍 粒子星球加载中 ...</div>
+<div id="gesture">👋 请将手对准摄像头</div>
+<div id="nocam">⚠️ 未检测到摄像头，请允许摄像头访问权限<br>页面将以自动旋转模式运行</div>
+<div id="info">🖐 手部位置移动 = 环绕旋转 &nbsp;·&nbsp; 🤛 握拳后退 = 拉远(先慢后快) &nbsp;·&nbsp; 🖐 张手前推 = 拉近(先快后慢)</div>
+
+<!-- MediaPipe Hands -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.js" crossorigin="anonymous"></script>
+
+<!-- Three.js Import Map -->
+<script type="importmap">
+{
+"imports":{
+"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+}
+}
+</script>
+
+<script type="module">
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+//  Three.js 3D Particle Planet — Hand Gesture Control
+// ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+import * as THREE from 'three';
+
+// ─── Renderer ───
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0x050510);
+document.body.appendChild(renderer.domElement);
+
+// ─── Scene & Camera ───
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 500);
+
+// Camera orbital state
+let theta = 0;             // horizontal angle
+let phi   = Math.PI / 4;   // vertical angle (from top: 0 = zenith, PI = nadir)
+let dist  = 7;             // distance from planet center
+const MIN_DIST  = 2.5;
+const MAX_DIST  = 18;
+const TGT_DIST  = 7;       // default / auto-return distance
+
+let handActive = false;
+let autoRotateSpeed = 0.003;
+let targetTheta = theta;
+let targetPhi   = phi;
+
+// ─── Glow Sprite Texture ───
+function glowTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0.0, 'rgba(255,255,255,1)');
+  g.addColorStop(0.1, 'rgba(255,255,255,0.95)');
+  g.addColorStop(0.4, 'rgba(255,255,255,0.5)');
+  g.addColorStop(0.7, 'rgba(255,255,255,0.15)');
+  g.addColorStop(1.0, 'rgba(255,255,255,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+}
+const dotTex = glowTexture();
+
+// ─── Background Stars ───
+function createStars() {
+  const N = 5000;
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(N * 3);
+  for (let i = 0; i < N; i++) {
+    const r = 60 + Math.random() * 250;
+    const t = Math.random() * Math.PI * 2;
+    const p = Math.acos(2 * Math.random() - 1);
+    pos[i*3]   = r * Math.sin(p) * Math.cos(t);
+    pos[i*3+1] = r * Math.sin(p) * Math.sin(t);
+    pos[i*3+2] = r * Math.cos(p);
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  const mat = new THREE.PointsMaterial({
+    size: 0.25, map: dotTex, blending: THREE.AdditiveBlending,
+    depthWrite: false, transparent: true, color: 0xffffff,
+    opacity: 0.6, sizeAttenuation: true
+  });
+  return new THREE.Points(geo, mat);
+}
+scene.add(createStars());
+
+// ─── Planet Group ───
+const group = new THREE.Group();
+scene.add(group);
+
+// ─── Orange Sphere Particles ───
+function sphereParticles() {
+  const N = 24000;
+  const R = 3;
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(N * 3);
+  const col = new Float32Array(N * 3);
+  const siz = new Float32Array(N);
+  const golden = (1 + Math.sqrt(5)) / 2;
+
+  for (let i = 0; i < N; i++) {
+    // Fibonacci sphere → uniform distribution
+    const th = 2 * Math.PI * i / golden;
+    const ph = Math.acos(1 - 2 * (i + 0.5) / N);
+    const rr = R * (1 + (Math.random() - 0.5) * 0.02);
+    pos[i*3]   = rr * Math.sin(ph) * Math.cos(th);
+    pos[i*3+1] = rr * Math.sin(ph) * Math.sin(th);
+    pos[i*3+2] = rr * Math.cos(ph);
+
+    // Vibrant orange with subtle variation
+    col[i*3]   = 1.0;
+    col[i*3+1] = 0.32 + Math.random() * 0.38;
+    col[i*3+2] = 0.03 + Math.random() * 0.09;
+
+    siz[i] = 0.07 + Math.random() * 0.11;
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('color',   new THREE.BufferAttribute(col, 3));
+  geo.setAttribute('size',    new THREE.BufferAttribute(siz, 1));
+
+  const mat = new THREE.PointsMaterial({
+    size: 0.13, map: dotTex, blending: THREE.AdditiveBlending,
+    depthWrite: false, transparent: true, vertexColors: true,
+    sizeAttenuation: true
+  });
+  return new THREE.Points(geo, mat);
+}
+group.add(sphereParticles());
+
+// ─── Rings ───
+function ring(innerR, outerR, N, r, g, b, sz) {
+  const geo = new THREE.BufferGeometry();
+  const pos = new Float32Array(N * 3);
+  const siz = new Float32Array(N);
+  for (let i = 0; i < N; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const rad = innerR + Math.random() * (outerR - innerR);
+    pos[i*3]   = rad * Math.cos(a);
+    pos[i*3+1] = (Math.random() - 0.5) * 0.25;
+    pos[i*3+2] = rad * Math.sin(a);
+    siz[i] = sz * (0.4 + Math.random() * 0.6);
+  }
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('size', new THREE.BufferAttribute(siz, 1));
+  const mat = new THREE.PointsMaterial({
+    size: sz, map: dotTex, blending: THREE.AdditiveBlending,
+    depthWrite: false, transparent: true,
+    color: new THREE.Color(r, g, b), opacity: 0.92,
+    sizeAttenuation: true
+  });
+  return new THREE.Points(geo, mat);
+}
+
+// Ring 1: inner, slight blue-white
+const r1 = ring(4.2, 5.0, 8000, 0.85, 0.88, 1.0, 0.05);
+r1.rotation.x = 0.15;
+group.add(r1);
+
+// Ring 2: outer, warm white
+const r2 = ring(5.5, 7.0, 14000, 1.0, 0.95, 0.88, 0.035);
+r2.rotation.x = -0.08;
+group.add(r2);
+
+// ─── Update Camera ───
+function updateCamera() {
+  camera.position.set(
+    dist * Math.sin(theta) * Math.cos(phi),
+    dist * Math.sin(phi),
+    dist * Math.cos(theta) * Math.cos(phi)
+  );
+  camera.lookAt(0, 0, 0);
+}
+updateCamera();
+
+// ─── Gesture Detection ───
+const gestureEl = document.getElementById('gesture');
+let lastAvgZ = 0;
+
+/** Normalized hand size = distance wrist→midMCP */
+function handSize(lm) {
+  return Math.hypot(lm[0].x-lm[9].x, lm[0].y-lm[9].y, lm[0].z-lm[9].z);
+}
+
+/** Is fist? → fingertips close to palm center */
+function isFist(lm) {
+  const hs = handSize(lm);
+  if (hs < 0.001) return false;
+  const tips = [8, 12, 16, 20];
+  const cx = (lm[5].x+lm[9].x+lm[13].x+lm[17].x)/4;
+  const cy = (lm[5].y+lm[9].y+lm[13].y+lm[17].y)/4;
+  const cz = (lm[5].z+lm[9].z+lm[13].z+lm[17].z)/4;
+  let d = 0;
+  for (const i of tips) d += Math.hypot(lm[i].x-cx, lm[i].y-cy, lm[i].z-cz);
+  return (d / 4) / hs < 0.45;
+}
+
+/** Is open palm? → fingertips far from palm center */
+function isPalm(lm) {
+  const hs = handSize(lm);
+  if (hs < 0.001) return false;
+  const tips = [8, 12, 16, 20];
+  const cx = (lm[5].x+lm[9].x+lm[13].x+lm[17].x)/4;
+  const cy = (lm[5].y+lm[9].y+lm[13].y+lm[17].y)/4;
+  const cz = (lm[5].z+lm[9].z+lm[13].z+lm[17].z)/4;
+  let d = 0;
+  for (const i of tips) d += Math.hypot(lm[i].x-cx, lm[i].y-cy, lm[i].z-cz);
+  return (d / 4) / hs > 1.05;
+}
+
+// ─── MediaPipe Hands Setup ───
+const hands = new Hands({
+  locateFile: (f) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/${f}`
+});
+hands.setOptions({
+  maxNumHands: 1,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.6,
+  minTrackingConfidence: 0.6
+});
+
+// Webcam <video> (kept out of DOM)
+const video = document.createElement('video');
+video.setAttribute('playsinline', '');
+video.setAttribute('autoplay', '');
+
+hands.onResults((res) => {
+  if (!res.multiHandLandmarks || res.multiHandLandmarks.length === 0) {
+    handActive = false;
+    gestureEl.classList.remove('show');
+    return;
+  }
+  handActive = true;
+  const lm = res.multiHandLandmarks[0];
+  const wl = res.multiHandWorldLandmarks ? res.multiHandWorldLandmarks[0] : null;
+
+  // ── Hand position → camera orbit ──
+  // Hand center (middle-finger MCP) mapped to [-1, 1]
+  const hx = (lm[9].x - 0.5) * 2;
+  const hy = (lm[9].y - 0.5) * 2;
+
+  targetTheta = hx * Math.PI * 0.7;
+  targetPhi = Math.max(0.15, Math.min(Math.PI - 0.15,
+    (1 - hy) * Math.PI / 3 + Math.PI / 6));
+
+  // Smooth follow (lerp)
+  theta += (targetTheta - theta) * 0.07;
+  phi   += (targetPhi - phi)   * 0.07;
+
+  // ── Gesture + Zoom ──
+  const fist  = isFist(lm);
+  const palm  = isPalm(lm);
+
+  if (fist) {
+    gestureEl.textContent = '🤛 握拳 — 拉远 (先慢后快)';
+    gestureEl.classList.add('show');
+  } else if (palm) {
+    gestureEl.textContent = '🖐 张开 — 拉近 (先快后慢)';
+    gestureEl.classList.add('show');
+  } else {
+    gestureEl.textContent = '👋 移动手部旋转视角';
+    gestureEl.classList.add('show');
+  }
+
+  // ── Depth-based zoom ──
+  if (wl) {
+    // Average world Z (lower = closer to camera in MediaPipe world coords)
+    let avgZ = 0;
+    for (const p of wl) avgZ += p.z;
+    avgZ /= wl.length;
+
+    if (lastAvgZ !== 0) {
+      const dz = avgZ - lastAvgZ;  // positive = moving away, negative = moving toward
+
+      if (fist && dz > 0.003) {
+        // Ease-in: slow start → fast
+        const t = Math.min(dz / 0.035, 1);
+        dist += t * t * 3.5;
+      }
+      if (palm && dz < -0.003) {
+        // Ease-out: fast start → slow
+        const t = Math.min(-dz / 0.035, 1);
+        dist -= (1 - (1 - t) * (1 - t)) * 3.5;
+      }
+    }
+    lastAvgZ = avgZ;
+  }
+
+  dist = Math.max(MIN_DIST, Math.min(MAX_DIST, dist));
+});
+
+// ─── Start Webcam ───
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
+    });
+    video.srcObject = stream;
+    await video.play();
+
+    // Pump frames through MediaPipe
+    async function pump() {
+      if (video.readyState >= 2) {
+        await hands.send({ image: video });
+      }
+      requestAnimationFrame(pump);
+    }
+    pump();
+    return true;
+  } catch (e) {
+    console.warn('Camera not available:', e.message);
+    document.getElementById('nocam').style.display = 'flex';
+    gestureEl.classList.remove('show');
+    return false;
+  }
+}
+startCamera();
+
+// ─── Window Resize ───
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ─── Animation Loop ───
+(function loop() {
+  requestAnimationFrame(loop);
+
+  if (!handActive) {
+    // Auto-rotate & return to default distance
+    theta += autoRotateSpeed;
+    dist  += (TGT_DIST - dist) * 0.004;
+  }
+
+  dist = Math.max(MIN_DIST, Math.min(MAX_DIST, dist));
+  updateCamera();
+
+  // Planet slow spin
+  group.rotation.y += 0.0006;
+  group.rotation.x += 0.00015;
+
+  renderer.render(scene, camera);
+})();
+
+// ─── Ready ───
+document.getElementById('loading').classList.add('hidden');
+console.log('🌍 3D Particle Planet ready — show your hand to the camera!');
+</script>
+</body>
+</html>

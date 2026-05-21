@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
+<title>3D 粒子交互世界</title>
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@700;900&display=swap" rel="stylesheet">
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#000;font-family:'Noto Sans SC',sans-serif}
+#bg-video{position:fixed;top:0;left:0;width:100vw;height:100vh;object-fit:cover;z-index:0;transform:scaleX(-1)}
+#overlay{position:fixed;top:0;left:0;width:100%;height:100%;z-index:1;pointer-events:none}
+#loading{
+  position:fixed;inset:0;z-index:100;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  background:radial-gradient(ellipse at center,#1a0a2e,#000);
+  color:#fff;font-size:18px;transition:opacity 1.2s;letter-spacing:2px
+}
+#loading.hidden{opacity:0;pointer-events:none}
+#loading .spinner{width:48px;height:48px;border:3px solid rgba(255,150,200,0.15);border-top-color:#ff88bb;border-radius:50%;animation:spin 1s linear infinite;margin-bottom:24px}
+@keyframes spin{to{transform:rotate(360deg)}}
+#loading .sub{font-size:13px;color:rgba(255,255,255,0.4);margin-top:10px}
+
+#ui-hint{
+  position:fixed;bottom:28px;left:50%;transform:translateX(-50%);
+  color:rgba(255,255,255,0.2);font-size:12px;z-index:10;
+  text-align:center;line-height:1.8;letter-spacing:0.5px;
+  pointer-events:none;user-select:none;text-shadow:0 0 12px rgba(0,0,0,0.8);
+  transition:opacity 0.8s;background:rgba(0,0,0,0.3);padding:6px 18px;border-radius:16px;
+  backdrop-filter:blur(4px);border:1px solid rgba(255,255,255,0.04);
+}
+#ui-hint .hl{color:rgba(255,180,200,0.5)}
+#gesture-label{
+  position:fixed;top:24px;left:50%;transform:translateX(-50%);
+  z-index:10;pointer-events:none;user-select:none;
+  background:rgba(0,0,0,0.45);backdrop-filter:blur(6px);
+  padding:8px 22px;border-radius:24px;
+  color:rgba(255,255,255,0.75);font-size:15px;
+  border:1px solid rgba(255,255,255,0.06);
+  opacity:0;transition:opacity 0.4s;
+  text-shadow:0 2px 8px rgba(0,0,0,0.6);
+  white-space:nowrap;
+}
+#gesture-label.show{opacity:1}
+#status-bar{
+  position:fixed;top:76px;left:50%;transform:translateX(-50%);
+  z-index:10;pointer-events:none;user-select:none;
+  display:flex;gap:16px;font-size:12px;
+  color:rgba(255,255,255,0.25);
+  opacity:0;transition:opacity 0.5s;
+}
+#status-bar.show{opacity:1}
+#status-bar .tag{padding:3px 12px;border-radius:12px;background:rgba(0,0,0,0.3);backdrop-filter:blur(4px);border:1px solid rgba(255,255,255,0.05)}
+#status-bar .tag .val{color:rgba(255,180,200,0.7)}
+</style>
+</head>
+<body>
+
+<video id="bg-video" autoplay playsinline muted></video>
+<div id="overlay"></div>
+
+<div id="loading">
+  <div class="spinner"></div>
+  <div>粒子世界加载中</div>
+  <div class="sub">正在初始化摄像头 &amp; 手势模型 ...</div>
+</div>
+
+<div id="gesture-label">👋 请将双手对准摄像头</div>
+
+<div id="status-bar">
+  <div class="tag">左手: <span class="val" id="left-gesture">—</span></div>
+  <div class="tag">右手: <span class="val" id="right-gesture">—</span></div>
+  <div class="tag">模式: <span class="val" id="mode-label">—</span></div>
+</div>
+
+<div id="ui-hint">
+  <span class="hl">👈 左手:</span> 1指=HELLO &nbsp; 2指=我是可可可可 &nbsp; 3指=很高兴认识你 &nbsp;｜&nbsp;
+  <span class="hl">👉 右手:</span> 张开=扩散旋转 &nbsp; 握拳=跳动爱心
+</div>
+
+<!-- MediaPipe -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/hands.js" crossorigin></script>
+
+<!-- Three.js -->
+<script type="importmap">
+{
+"imports":{
+"three":"https://cdn.jsdelivr.net/npm/three@0.163.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.163.0/examples/jsm/"
+}
+}
+</script>
+
+<script type="module">
+// ═══════════════════════════════════════════════════════════════════
+//  3D Interactive Particle World
+//  - Left hand: 1/2/3 fingers → select text
+//  - Right hand: open = spread+rotate, fist = beating heart
+//  - Particles avoid left hand area at all times
+// ═══════════════════════════════════════════════════════════════════
+import * as THREE from 'three';
+
+// ─── Constants ───
+const N_PARTICLES = 30000;
+const MIN_PARTICLE_SIZE = 0.012;
+const MAX_PARTICLE_SIZE = 0.035;
+const AVOID_RADIUS = 1.6;
+const AVOID_STRENGTH = 3.0;
+
+// ─── DOM refs ───
+const bgVideo    = document.getElementById('bg-video');
+const overlay    = document.getElementById('overlay');
+const loadingEl  = document.getElementById('loading');
+const gestureEl  = document.getElementById('gesture-label');
+const statusBar  = document.getElementById('status-bar');
+const leftGEl    = document.getElementById('left-gesture');
+const rightGEl   = document.getElementById('right-gesture');
+const modeEl     = document.getElementById('mode-label');
+
+// ─── Three.js Setup ───
+const scene = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 100);
+camera.position.set(0, 0, 9);
+camera.lookAt(0, 0, 0);
+
+const renderer = new THREE.WebGLRenderer({
+  alpha: true, antialias: true
+});
+renderer.setSize(innerWidth, innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
+renderer.domElement.style.position = 'fixed';
+renderer.domElement.style.top = '0';
+renderer.domElement.style.left = '0';
+renderer.domElement.style.zIndex = '1';
+renderer.domElement.style.pointerEvents = 'none';
+overlay.appendChild(renderer.domElement);
+
+// ─── Glow Texture ───
+function makeGlowTex() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const ctx = c.getContext('2d');
+  const g = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+  g.addColorStop(0, 'rgba(255,255,255,1)');
+  g.addColorStop(0.15, 'rgba(255,255,255,0.92)');
+  g.addColorStop(0.4, 'rgba(255,255,255,0.45)');
+  g.addColorStop(0.7, 'rgba(255,255,255,0.1)');
+  g.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+}
+const glowTex = makeGlowTex();
+
+// ─── Particle System ───
+const geo = new THREE.BufferGeometry();
+const pos = new Float32Array(N_PARTICLES * 3);
+const col = new Float32Array(N_PARTICLES * 3);
+const siz = new Float32Array(N_PARTICLES);
+const vel = new Float32Array(N_PARTICLES * 3);    // velocity/smoothing
+const tgt = new Float32Array(N_PARTICLES * 3);    // current target
+const baseTgt = new Float32Array(N_PARTICLES * 3); // base formation target
+
+// Spread offsets (random per particle, constant)
+const spreadOffset = new Float32Array(N_PARTICLES * 3);
+
+// Pre-compute colors (pink ↔ white mix) and sizes
+for (let i = 0; i < N_PARTICLES; i++) {
+  const mix = Math.random();
+  // Pink: (1.0, 0.5~0.75, 0.6~0.85) → White: (1.0, 1.0, 1.0)
+  col[i*3]   = 1.0;
+  col[i*3+1] = 0.5 + mix * 0.5;
+  col[i*3+2] = 0.6 + mix * 0.4;
+  siz[i] = MIN_PARTICLE_SIZE + Math.random() * (MAX_PARTICLE_SIZE - MIN_PARTICLE_SIZE);
+
+  // Spread offsets: direction from center, random magnitude
+  const th = Math.random() * Math.PI * 2;
+  const ph = Math.acos(2 * Math.random() - 1);
+  const r  = 2.5 + Math.random() * 4.5;
+  spreadOffset[i*3]   = r * Math.sin(ph) * Math.cos(th);
+  spreadOffset[i*3+1] = r * Math.sin(ph) * Math.sin(th);
+  spreadOffset[i*3+2] = r * Math.cos(ph);
+}
+
+geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+geo.setAttribute('color',    new THREE.BufferAttribute(col, 3));
+geo.setAttribute('size',     new THREE.BufferAttribute(siz, 1));
+
+const mat = new THREE.PointsMaterial({
+  size: 0.045, map: glowTex, blending: THREE.AdditiveBlending,
+  depthWrite: false, transparent: true, vertexColors: true,
+  sizeAttenuation: true, opacity: 0.92
+});
+const points = new THREE.Points(geo, mat);
+scene.add(points);
+
+// ─── State ───
+const state = {
+  leftFingers: 0,        // 1, 2, or 3
+  rightHandOpen: false,
+  rightHandFist: false,
+  handAngle: 0,          // right hand rotation in radians
+  leftHandPos: null,     // {x,y,z} in scene coords
+  rightHandPos: null,    // {x,y,z} in scene coords
+  currentMode: 'idle',   // 'text1' | 'text2' | 'text3' | 'heart'
+  displayMode: 'text1',  // which text to show
+  isHeart: false,        // currently showing heart
+  heartTime: 0,
+  rightHandAvail: false,
+  leftHandAvail: false,
+  angleSmooth: 0,
+  spreadAmount: 0,       // 0=contracted, 1=fully spread
+  targetSpread: 0
+};
+
+// ─── Text → 3D Points ───
+let text1Points = null, text2Points = null, text3Points = null;
+
+async function generateTextPoints(text, canvasW, canvasH, fontStr) {
+  // Wait for fonts
+  await document.fonts.ready;
+  // Extra delay for Google Fonts to load
+  await new Promise(r => setTimeout(r, 150));
+
+  const offscreen = document.createElement('canvas');
+  offscreen.width  = canvasW;
+  offscreen.height = canvasH;
+  const ctx = offscreen.getContext('2d');
+
+  // Determine font size based on text length
+  let fontSize = canvasH * 0.85;
+  if (text.length > 5) fontSize = canvasH * 0.6;
+  if (text.length > 7) fontSize = canvasH * 0.45;
+
+  ctx.clearRect(0, 0, canvasW, canvasH);
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${fontSize}px ${fontStr}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, canvasW / 2, canvasH / 2);
+
+  const imageData = ctx.getImageData(0, 0, canvasW, canvasH);
+  const data = imageData.data;
+  const step = 2;
+  const points = [];
+
+  for (let y = 0; y < canvasH; y += step) {
+    for (let x = 0; x < canvasW; x += step) {
+      const idx = (y * canvasW + x) * 4;
+      if (data[idx] > 128) {
+        // Map to 3D coords: x ∈ [-4.5, 4.5], y ∈ [-2.5, 2.5]
+        const px = (x / canvasW - 0.5) * 9.0;
+        const py = -(y / canvasH - 0.5) * 5.0;
+        points.push({ x: px, y: py });
+      }
+    }
+  }
+  return points;
+}
+
+// ─── Text Init ───
+async function initTexts() {
+  const font = '"Noto Sans SC", "Microsoft YaHei", "PingFang SC", "SimHei", sans-serif';
+  text1Points = await generateTextPoints('HELLO', 600, 200, font);
+  text2Points = await generateTextPoints('我是可可可可', 900, 240, font);
+  text3Points = await generateTextPoints('很高兴认识你', 1000, 240, font);
+
+  // Assign each particle a target from its text pool
+  function assignTargets(ptPool, targetArray) {
+    if (!ptPool || ptPool.length === 0) return false;
+    for (let i = 0; i < N_PARTICLES; i++) {
+      const p = ptPool[i % ptPool.length];
+      const jitter = 0.015;
+      targetArray[i*3]   = p.x + (Math.random() - 0.5) * jitter;
+      targetArray[i*3+1] = p.y + (Math.random() - 0.5) * jitter;
+      targetArray[i*3+2] = (Math.random() - 0.5) * 0.6;
+    }
+    return true;
+  }
+  assignTargets(text1Points, tgt);
+  // Copy to baseTgt
+  for (let i = 0; i < N_PARTICLES * 3; i++) baseTgt[i] = tgt[i];
+  // Store text targets separately
+  window._t1 = new Float32Array(N_PARTICLES * 3);
+  window._t2 = new Float32Array(N_PARTICLES * 3);
+  window._t3 = new Float32Array(N_PARTICLES * 3);
+  assignTargets(text1Points, window._t1);
+  assignTargets(text2Points, window._t2);
+  assignTargets(text3Points, window._t3);
+}
+initTexts();
+
+// ─── Heart Shape 3D ───
+function generateHeartTargets(numPts) {
+  const out = new Float32Array(numPts * 3);
+  for (let i = 0; i < numPts; i++) {
+    // Use multiple methods to fill the heart volume
+    let x, y, z;
+    if (i < numPts * 0.7) {
+      // Surface points
+      const t = Math.random() * Math.PI * 2;
+      const s = 0.155;
+      x = s * 16 * Math.pow(Math.sin(t), 3);
+      y = s * (13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t));
+      // Add depth
+      z = (Math.random() - 0.5) * 1.8 * (1 - (x*x + y*y) / 2);
+    } else {
+      // Volume fill: random point inside heart
+      const t = Math.random() * Math.PI * 2;
+      const r = Math.random() * 0.9;
+      const s = 0.155;
+      const rt = r * Math.PI * 2;
+      x = s * r * 16 * Math.pow(Math.sin(t), 3);
+      y = s * r * (13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t));
+      z = (Math.random() - 0.5) * 1.2 * (1 - r * 0.5);
+    }
+    out[i*3]   = x;
+    out[i*3+1] = y - 0.2; // slight downward shift
+    out[i*3+2] = z;
+  }
+  return out;
+}
+const heartTargets = generateHeartTargets(N_PARTICLES);
+
+// ─── Heart Beat Scale ───
+function getHeartScale(time) {
+  const period = 0.85; // ~70 BPM
+  const t = (time % period) / period;
+  // Lub-dub: two Gaussian spikes
+  const lub = 0.12 * Math.exp(-((t - 0.08) ** 2) / 0.004);
+  const dub = 0.07 * Math.exp(-((t - 0.28) ** 2) / 0.007);
+  return 1.0 + lub + dub;
+}
+
+// ─── Smoothing ───
+let lerpSpeed = 0.06;
+
+function lerpParticles(dt) {
+  const spread = state.spreadAmount;
+  const isHeart = state.isHeart;
+  const angle = state.angleSmooth;
+
+  // Compute per-particle target
+  for (let i = 0; i < N_PARTICLES; i++) {
+    const i3 = i * 3;
+    let tx, ty, tz;
+
+    if (isHeart) {
+      // Heart target
+      const hx = heartTargets[i3];
+      const hy = heartTargets[i3+1];
+      const hz = heartTargets[i3+2];
+      // Apply beating scale
+      const scale = getHeartScale(state.heartTime);
+      tx = hx * scale;
+      ty = hy * scale;
+      tz = hz * scale;
+    } else {
+      // Text target: blend between contracted text and spread
+      let baseX, baseY, baseZ;
+      if (state.displayMode === 'text1' && window._t1) {
+        baseX = window._t1[i3]; baseY = window._t1[i3+1]; baseZ = window._t1[i3+2];
+      } else if (state.displayMode === 'text2' && window._t2) {
+        baseX = window._t2[i3]; baseY = window._t2[i3+1]; baseZ = window._t2[i3+2];
+      } else if (state.displayMode === 'text3' && window._t3) {
+        baseX = window._t3[i3]; baseY = window._t3[i3+1]; baseZ = window._t3[i3+2];
+      } else {
+        baseX = tgt[i3]; baseY = tgt[i3+1]; baseZ = tgt[i3+2];
+      }
+
+      // Spread offset with rotation
+      const sox = spreadOffset[i3];
+      const soy = spreadOffset[i3+1];
+      const soz = spreadOffset[i3+2];
+
+      // Rotate spread offset by hand angle (around Y axis)
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      const rox = sox * cosA + soz * sinA;
+      const roz = -sox * sinA + soz * cosA;
+
+      tx = baseX + rox * spread;
+      ty = baseY + soy * spread;
+      tz = baseZ + roz * spread;
+    }
+
+    // Left hand avoidance
+    if (state.leftHandPos) {
+      const lx = state.leftHandPos.x;
+      const ly = state.leftHandPos.y;
+      const lz = state.leftHandPos.z;
+      const dx = tx - lx;
+      const dy = ty - ly;
+      const dz = tz - lz;
+      const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+      if (dist < AVOID_RADIUS && dist > 0.001) {
+        const force = AVOID_STRENGTH * (1 - dist / AVOID_RADIUS);
+        const norm = 1 / dist;
+        tx += dx * norm * force * 0.15;
+        ty += dy * norm * force * 0.15;
+        tz += dz * norm * force * 0.15;
+      }
+    }
+
+    // Lerp velocity toward target
+    const speed = isHeart ? 0.09 : (spread > 0.5 ? 0.025 : 0.055);
+    vel[i3]   += (tx - pos[i3])   * speed;
+    vel[i3+1] += (ty - pos[i3+1]) * speed;
+    vel[i3+2] += (tz - pos[i3+2]) * speed;
+    // Damping
+    vel[i3]   *= 0.92;
+    vel[i3+1] *= 0.92;
+    vel[i3+2] *= 0.92;
+
+    // Apply velocity
+    pos[i3]   += vel[i3]   * dt * 60;
+    pos[i3+1] += vel[i3+1] * dt * 60;
+    pos[i3+2] += vel[i3+2] * dt * 60;
+  }
+  geo.attributes.position.needsUpdate = true;
+}
+
+// ─── Gesture Recognition ───
+function handSize(lm) {
+  return Math.hypot(lm[0].x-lm[9].x, lm[0].y-lm[9].y, lm[0].z-lm[9].z);
+}
+
+function countFingers(lm) {
+  const hs = handSize(lm);
+  if (hs < 0.001) return 0;
+  let cnt = 0;
+
+  // Thumb: tip vs IP
+  const td = Math.hypot(lm[4].x-lm[3].x, lm[4].y-lm[3].y, lm[4].z-lm[3].z);
+  if (td / hs > 0.35) cnt++;
+
+  const fingers = [
+    {tip:8,pip:6},{tip:12,pip:10},{tip:16,pip:14},{tip:20,pip:18}
+  ];
+  for (const f of fingers) {
+    const d = Math.hypot(lm[f.tip].x-lm[f.pip].x, lm[f.tip].y-lm[f.pip].y, lm[f.tip].z-lm[f.pip].z);
+    if (d / hs > 0.45) cnt++;
+  }
+  return cnt;
+}
+
+function isFistGesture(lm) {
+  return countFingers(lm) <= 1;
+}
+
+function isOpenPalm(lm) {
+  return countFingers(lm) >= 4;
+}
+
+function getHandAngle(lm) {
+  // Angle of wrist→middleMCP vector in image plane
+  return Math.atan2(lm[9].y - lm[0].y, lm[9].x - lm[0].x);
+}
+
+function handCenter3D(lm, wl) {
+  // Map normalized x,y to scene coords; use world z for depth
+  const x = (lm[9].x - 0.5) * 12;
+  const y = (0.5 - lm[9].y) * 8;
+  const z = wl ? wl[9].z * 2.5 : 0;
+  return { x, y, z };
+}
+
+// ─── MediaPipe ───
+const hands = new Hands({
+  locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4/${f}`
+});
+hands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.65,
+  minTrackingConfidence: 0.6
+});
+
+function updateModeLabel() {
+  if (state.isHeart) {
+    modeEl.textContent = '💗 跳动爱心';
+    return;
+  }
+  const labels = { text1: '📝 HELLO', text2: '📝 我是可可可可', text3: '📝 很高兴认识你' };
+  modeEl.textContent = labels[state.displayMode] || '—';
+  if (state.spreadAmount > 0.3) {
+    modeEl.textContent += ' ✦ 扩散';
+  }
+}
+
+hands.onResults((res) => {
+  // Reset availability
+  state.leftHandAvail = false;
+  state.rightHandAvail = false;
+  state.leftHandPos = null;
+  state.rightHandPos = null;
+
+  if (!res.multiHandLandmarks || res.multiHandLandmarks.length === 0) {
+    gestureEl.classList.remove('show');
+    statusBar.classList.remove('show');
+    return;
+  }
+
+  gestureEl.classList.add('show');
+  statusBar.classList.add('show');
+
+  for (let h = 0; h < res.multiHandLandmarks.length; h++) {
+    const lm = res.multiHandLandmarks[h];
+    const wl = res.multiHandWorldLandmarks ? res.multiHandWorldLandmarks[h] : null;
+    const handedness = res.multiHandedness ? res.multiHandedness[h].label : 'Unknown';
+    const isRight = handedness === 'Right';
+
+    const cnt = countFingers(lm);
+    const angle = getHandAngle(lm);
+    const center3D = handCenter3D(lm, wl);
+
+    if (isRight) {
+      state.rightHandAvail = true;
+      state.rightHandPos = center3D;
+      state.rightHandOpen = isOpenPalm(lm);
+      state.rightHandFist = isFistGesture(lm);
+
+      // Smooth angle tracking
+      state.angleSmooth += (angle - state.angleSmooth) * 0.12;
+
+      // Update right hand label
+      if (state.rightHandFist) {
+        rightGEl.textContent = '🤛 握拳';
+        state.targetSpread = 0;
+        state.isHeart = true;
+      } else if (state.rightHandOpen) {
+        rightGEl.textContent = '🖐 张开';
+        state.targetSpread = 0.85;
+        state.isHeart = false;
+      } else {
+        rightGEl.textContent = `✌️ ${cnt}指`;
+        state.targetSpread = 0.4;
+        state.isHeart = false;
+      }
+    } else {
+      // Left hand
+      state.leftHandAvail = true;
+      state.leftHandPos = center3D;
+
+      // Determine left hand gesture: 1, 2, or 3 fingers
+      state.leftFingers = cnt;
+      if (cnt <= 1) {
+        leftGEl.textContent = '☝️ 1指';
+        state.displayMode = 'text1';
+        gestureEl.textContent = '📝 HELLO';
+      } else if (cnt === 2) {
+        leftGEl.textContent = '✌️ 2指';
+        state.displayMode = 'text2';
+        gestureEl.textContent = '📝 我是可可可可';
+      } else if (cnt >= 3) {
+        leftGEl.textContent = '🖖 3指';
+        state.displayMode = 'text3';
+        gestureEl.textContent = '📝 很高兴认识你';
+      }
+      // For fist (0 fingers), keep current display mode
+    }
+  }
+
+  // If heart mode, override gesture text
+  if (state.isHeart) {
+    gestureEl.textContent = '💗 跳动爱心 ❤️';
+  }
+
+  updateModeLabel();
+});
+
+// ─── Start Camera ───
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: 'user' }
+    });
+    bgVideo.srcObject = stream;
+    await bgVideo.play();
+
+    // Pump frames to MediaPipe
+    async function pump() {
+      if (bgVideo.readyState >= 2) {
+        await hands.send({ image: bgVideo });
+      }
+      requestAnimationFrame(pump);
+    }
+
+    // Wait a beat for MediaPipe model to load
+    setTimeout(() => {
+      pump();
+      loadingEl.classList.add('hidden');
+    }, 800);
+  } catch (e) {
+    console.warn('Camera error:', e.message);
+    loadingEl.querySelector('.sub').textContent = '⚠️ 摄像头不可用，展示自动旋转模式';
+    gestureEl.textContent = '⚠️ 摄像头不可用';
+    setTimeout(() => loadingEl.classList.add('hidden'), 2000);
+  }
+}
+startCamera();
+
+// ─── Resize ───
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ─── Clock ───
+let lastTime = 0;
+
+// ─── Animation Loop ───
+(function loop(time) {
+  requestAnimationFrame(loop);
+  const dt = Math.min((time - lastTime) / 1000, 0.05);
+  lastTime = time;
+
+  // Spread smooth transition
+  state.spreadAmount += (state.targetSpread - state.spreadAmount) * 0.04;
+
+  // Heart time
+  state.heartTime += dt;
+
+  // No hands fallback: auto-demo
+  if (!state.rightHandAvail && !state.leftHandAvail) {
+    state.angleSmooth += 0.005;
+    state.isHeart = Math.sin(time * 0.0003) > 0.3;
+    state.targetSpread = state.isHeart ? 0 : 0.7;
+    state.spreadAmount += (state.targetSpread - state.spreadAmount) * 0.02;
+    modeEl.textContent = state.isHeart ? '💗 自动演示' : '✦ 自动演示';
+    gestureEl.textContent = '👋 请将双手对准摄像头';
+    gestureEl.classList.remove('show');
+    statusBar.classList.remove('show');
+  } else {
+    gestureEl.classList.add('show');
+    statusBar.classList.add('show');
+  }
+
+  // Update particles
+  lerpParticles(dt);
+
+  // Auto-adjust camera for heart
+  if (state.isHeart) {
+    camera.position.z += (7 - camera.position.z) * 0.02;
+  } else {
+    camera.position.z += (9 - camera.position.z) * 0.02;
+  }
+  camera.lookAt(0, 0, 0);
+
+  renderer.render(scene, camera);
+})(0);
+
+console.log('🌍 3D Particle World ready!');
+</script>
+</body>
+</html>
